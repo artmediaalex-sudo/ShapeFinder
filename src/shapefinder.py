@@ -7,8 +7,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint
-from PySide6.QtGui import QPixmap, QPainter, QPen
+from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint, QTimer, QElapsedTimer
+from PySide6.QtGui import QPixmap, QPainter, QPen, QColor, QFont, QLinearGradient, QBrush
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
     QVBoxLayout, QHBoxLayout, QListWidget, QTableWidget, QTableWidgetItem,
@@ -295,12 +295,12 @@ class SearchWorker(QThread):
 
 
 class RoiImageLabel(QLabel):
-    """Image label with a mouse-drawn rectangular selection."""
+    """Freehand lasso selection: trace any silhouette with the mouse."""
     def __init__(self, pixmap, parent=None):
         super().__init__(parent)
         self.original_pixmap = pixmap
-        self.selection = QRect()
-        self.drag_start = None
+        self.points = []
+        self.drawing = False
         self.setAlignment(Qt.AlignCenter)
         scaled = pixmap.scaled(1100, 680, Qt.KeepAspectRatio,
                                Qt.SmoothTransformation)
@@ -310,47 +310,65 @@ class RoiImageLabel(QLabel):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.drag_start = event.position().toPoint()
-            self.selection = QRect(self.drag_start, self.drag_start)
+            self.points = [event.position().toPoint()]
+            self.drawing = True
             self.update()
 
     def mouseMoveEvent(self, event):
-        if self.drag_start is not None:
-            self.selection = QRect(
-                self.drag_start, event.position().toPoint()
-            ).normalized()
+        if self.drawing:
+            point = event.position().toPoint()
+            if not self.points or (point - self.points[-1]).manhattanLength() >= 2:
+                self.points.append(point)
             self.update()
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.drag_start is not None:
-            self.selection = QRect(
-                self.drag_start, event.position().toPoint()
-            ).normalized()
-            self.drag_start = None
+        if event.button() == Qt.LeftButton and self.drawing:
+            point = event.position().toPoint()
+            if not self.points or point != self.points[-1]:
+                self.points.append(point)
+            self.drawing = False
             self.update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if not self.selection.isNull():
+        if len(self.points) >= 2:
             painter = QPainter(self)
-            painter.setPen(QPen(Qt.green, 3))
-            painter.drawRect(self.selection)
+            pen = QPen(QColor("#C5F36B"), 3)
+            painter.setPen(pen)
+            for first, second in zip(self.points, self.points[1:]):
+                painter.drawLine(first, second)
+            if not self.drawing and len(self.points) > 2:
+                painter.drawLine(self.points[-1], self.points[0])
             painter.end()
 
-    def selected_original_rect(self):
-        if self.selection.width() < 5 or self.selection.height() < 5:
+    def selected_original_points(self):
+        if len(self.points) < 3:
             return None
         pix = self.pixmap()
         sx = self.original_pixmap.width() / pix.width()
         sy = self.original_pixmap.height() / pix.height()
-        x = max(0, int(self.selection.x() * sx))
-        y = max(0, int(self.selection.y() * sy))
-        right = min(self.original_pixmap.width(),
-                    int((self.selection.x() + self.selection.width()) * sx))
-        bottom = min(self.original_pixmap.height(),
-                     int((self.selection.y() + self.selection.height()) * sy))
-        return x, y, right - x, bottom - y
+        coords = []
+        for point in self.points:
+            x = max(0, min(self.original_pixmap.width() - 1,
+                           int(round(point.x() * sx))))
+            y = max(0, min(self.original_pixmap.height() - 1,
+                           int(round(point.y() * sy))))
+            coords.append([x, y])
+        return np.asarray(coords, dtype=np.int32)
 
+    def selected_crop(self, source_image):
+        polygon = self.selected_original_points()
+        if polygon is None:
+            return None
+        mask = np.zeros(source_image.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(mask, [polygon], 255)
+        x, y, width, height = cv2.boundingRect(polygon)
+        if width < 5 or height < 5:
+            return None
+        crop = source_image[y:y + height, x:x + width].copy()
+        crop_mask = mask[y:y + height, x:x + width]
+        crop[crop_mask == 0] = 255
+        return crop
 
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
@@ -376,8 +394,8 @@ class RoiSelectionDialog(QDialog):
 
         layout = QVBoxLayout(self)
         instruction = QLabel(
-            "Зажми левую кнопку мыши и обведи прямоугольником одну деталь. "
-            "Затем нажми «Использовать выделение»."
+            "Зажми левую кнопку мыши и обведи контур детали любой формы. "
+            "Можно вести линию по изгибам; затем нажми «Использовать выделение»."
         )
         instruction.setWordWrap(True)
         layout.addWidget(instruction)
@@ -461,7 +479,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(controls)
         controls.addWidget(QLabel("Минимальная оценка совпадения контура:"))
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(85, 95)
+        self.slider.setRange(50, 100)
         self.slider.setValue(85)
         controls.addWidget(self.slider)
         self.slider_label = QLabel("85%")
@@ -572,7 +590,7 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
             if dialog.exec() != QDialog.Accepted:
                 return
-            crop = dialog.selected_crop()
+            crop = dialog.image_label.selected_crop(image)
         except Exception as exc:
             QMessageBox.critical(
                 self, "Ошибка окна выделения",
@@ -582,7 +600,7 @@ class MainWindow(QMainWindow):
         if crop is None:
             QMessageBox.information(
                 self, "Нет выделения",
-                "Сначала выдели деталь прямоугольником мыши."
+                "Сначала обведи контур детали мышью, удерживая левую кнопку."
             )
             return
         output = DATA_DIR / "sample_crop.png"
@@ -678,11 +696,96 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not value)
 
 
+class SplashScreen(QWidget):
+    """Animated three-second LIME EDITION startup splash."""
+    def __init__(self):
+        super().__init__(None, Qt.SplashScreen | Qt.FramelessWindowHint |
+                         Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(570, 310)
+        self.clock = QElapsedTimer()
+        self.clock.start()
+        self.animator = QTimer(self)
+        self.animator.timeout.connect(self.update)
+        self.animator.start(16)
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.move(screen.availableGeometry().center() - self.rect().center())
+
+    def paintEvent(self, event):
+        elapsed = self.clock.elapsed()
+        fade = min(1.0, elapsed / 650.0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        bounds = self.rect().adjusted(3, 3, -3, -3)
+        gradient = QLinearGradient(0, 0, self.width(), self.height())
+        gradient.setColorAt(0, QColor("#182319"))
+        gradient.setColorAt(1, QColor("#080D09"))
+        painter.setBrush(QBrush(gradient))
+        painter.setPen(QPen(QColor("#B9E85A"), 2))
+        painter.drawRoundedRect(bounds, 24, 24)
+
+        # Stylized magnifier with a custom angular silhouette inside.
+        painter.setOpacity(fade)
+        painter.setPen(QPen(QColor("#C5F36B"), 8, Qt.SolidLine, Qt.RoundCap))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QRectF(65, 75, 105, 105))
+        painter.drawLine(151, 161, 190, 200)
+        painter.setPen(QPen(QColor("#E8FFB5"), 3, Qt.SolidLine, Qt.RoundCap,
+                            Qt.RoundJoin))
+        painter.drawPolyline([
+            QPoint(91, 137), QPoint(109, 105), QPoint(129, 119),
+            QPoint(143, 94), QPoint(151, 142), QPoint(122, 158),
+            QPoint(91, 137)
+        ])
+
+        title_alpha = max(0.0, min(1.0, (elapsed - 220) / 500.0))
+        painter.setOpacity(title_alpha)
+        painter.setPen(QColor("#D7FF82"))
+        title_font = QFont("Segoe UI", 29)
+        title_font.setWeight(QFont.Bold)
+        painter.setFont(title_font)
+        painter.drawText(QRectF(205, 79, 330, 48), Qt.AlignLeft | Qt.AlignVCenter,
+                         "ShapeFinder")
+        edition_font = QFont("Segoe UI", 17)
+        edition_font.setWeight(QFont.DemiBold)
+        painter.setFont(edition_font)
+        painter.setPen(QColor("#A9D94D"))
+        painter.drawText(QRectF(208, 128, 320, 35), Qt.AlignLeft | Qt.AlignVCenter,
+                         "LIME EDITION")
+        painter.setPen(QColor("#EAF2E5"))
+        credit_font = QFont("Segoe UI", 11)
+        painter.setFont(credit_font)
+        painter.drawText(QRectF(208, 170, 320, 28), Qt.AlignLeft | Qt.AlignVCenter,
+                         "by Булавинцев Алексей")
+
+        # Animated lime accent line.
+        line_progress = max(0.0, min(1.0, (elapsed - 350) / 900.0))
+        painter.setOpacity(fade)
+        painter.setPen(QPen(QColor("#B9E85A"), 4, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(70, 244, int(70 + 430 * line_progress), 244)
+        painter.setOpacity(1.0)
+        painter.setPen(QColor("#73836A"))
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.drawText(QRectF(70, 260, 430, 20), Qt.AlignCenter,
+                         "SMART SILHOUETTE SEARCH")
+        painter.end()
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     window = MainWindow()
-    window.show()
+    splash = SplashScreen()
+
+    def launch_main():
+        splash.close()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    splash.show()
+    QTimer.singleShot(3000, launch_main)
     sys.exit(app.exec())
 
 
