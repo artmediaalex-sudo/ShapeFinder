@@ -74,11 +74,66 @@ def extract_contours(path, min_area_ratio=0.0007):
     return result
 
 
+def contour_fourier_descriptor(contour, samples=128, harmonics=32):
+    """Rotation-, scale-, translation- and start-point-invariant outline descriptor."""
+    points = contour.reshape(-1, 2).astype(np.float64)
+    if len(points) < 5:
+        return None
+
+    # Remove consecutive duplicate points before arc-length resampling.
+    keep = np.ones(len(points), dtype=bool)
+    keep[1:] = np.any(np.diff(points, axis=0) != 0, axis=1)
+    points = points[keep]
+    if len(points) < 5:
+        return None
+
+    closed = np.vstack((points, points[0]))
+    lengths = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    perimeter = float(lengths.sum())
+    if perimeter <= 1e-8:
+        return None
+
+    cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
+    targets = np.linspace(0.0, perimeter, samples, endpoint=False)
+    x = np.interp(targets, cumulative, closed[:, 0])
+    y = np.interp(targets, cumulative, closed[:, 1])
+    z = (x - x.mean()) + 1j * (y - y.mean())
+
+    scale = float(np.sqrt(np.mean(np.abs(z) ** 2)))
+    if scale <= 1e-8:
+        return None
+    z /= scale
+
+    spectrum = np.fft.fft(z) / samples
+    # Keep low-frequency outline structure; omit DC (translation).
+    descriptor = np.abs(spectrum[1:harmonics + 1])
+    norm = float(np.linalg.norm(descriptor))
+    if norm <= 1e-8:
+        return None
+    return descriptor / norm
+
+
 def shape_score(query, candidate):
-    distance = cv2.matchShapes(
+    q_desc = contour_fourier_descriptor(query)
+    c_desc = contour_fourier_descriptor(candidate)
+    if q_desc is None or c_desc is None:
+        return 0.0
+
+    # Fourier magnitudes compare the whole outer silhouette and are invariant
+    # to rotation, scale, translation and the contour's starting point.
+    outline_distance = float(np.mean(np.abs(q_desc - c_desc)))
+
+    hu_distance = float(cv2.matchShapes(
         query, candidate, cv2.CONTOURS_MATCH_I1, 0.0
-    )
-    score = 100.0 * math.exp(-2.2 * max(0.0, float(distance)))
+    ))
+    if not math.isfinite(hu_distance):
+        return 0.0
+
+    # The previous exponential formula compressed unrelated shapes near 100%.
+    # This calibration deliberately penalizes outline differences much more.
+    combined_distance = (32.0 * outline_distance +
+                         0.12 * math.log1p(max(0.0, hu_distance) * 10.0))
+    score = 100.0 * math.exp(-combined_distance)
     return max(0.0, min(100.0, score))
 
 
@@ -291,10 +346,10 @@ class MainWindow(QMainWindow):
 
         controls = QHBoxLayout()
         layout.addLayout(controls)
-        controls.addWidget(QLabel("Минимальная оценка сходства:"))
+        controls.addWidget(QLabel("Минимальная оценка совпадения контура:"))
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(40, 99)
-        self.slider.setValue(72)
+        self.slider.setValue(78)
         controls.addWidget(self.slider)
         self.slider_label = QLabel("72%")
         controls.addWidget(self.slider_label)
@@ -310,7 +365,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Исходный файл", "Сходство"])
+        self.table.setHorizontalHeaderLabels(["Исходный файл", "Совпадение контура"])
         self.table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.Stretch
         )
