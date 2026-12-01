@@ -90,6 +90,19 @@ def unpack_contour(points):
     return np.asarray(points, dtype=np.int32).reshape(-1, 1, 2)
 
 
+def index_one_file(item):
+    path, size, mtime = item
+    try:
+        contours = extract_contours(path)
+        payload = json.dumps(
+            [pack_contour(c) for c in contours],
+            separators=(",", ":")
+        )
+        return (str(path), size, mtime, payload, None)
+    except (OSError, cv2.error, ValueError) as exc:
+        return (str(path), size, mtime, None, str(exc))
+
+
 class IndexWorker(QThread):
     progress = Signal(int, int, str)
     done = Signal(int, int)
@@ -101,11 +114,16 @@ class IndexWorker(QThread):
 
     def run(self):
         try:
+            from concurrent.futures import ThreadPoolExecutor
+            workers = max(2, min(8, os.cpu_count() or 4))
+            cv2.setNumThreads(1)
+
             with sqlite3.connect(DB_PATH) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS images(
                     path TEXT PRIMARY KEY, size INTEGER, mtime REAL,
                     contours TEXT, indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )""")
+
                 files = []
                 for folder in self.folders:
                     for base, _, names in os.walk(folder):
@@ -113,36 +131,68 @@ class IndexWorker(QThread):
                             path = Path(base) / name
                             if path.suffix.lower() in EXTENSIONS:
                                 files.append(path)
-                indexed = skipped = 0
-                total = len(files)
-                for number, path in enumerate(files, 1):
+
+                # Read existing metadata once instead of querying SQLite per file.
+                existing = {
+                    row[0]: (row[1], row[2])
+                    for row in db.execute("SELECT path,size,mtime FROM images")
+                }
+
+                changed = []
+                skipped = 0
+                for path in files:
                     try:
                         stat = path.stat()
-                        previous = db.execute(
-                            "SELECT size,mtime FROM images WHERE path=?",
-                            (str(path),)
-                        ).fetchone()
+                        key = str(path)
+                        previous = existing.get(key)
                         if previous and previous[0] == stat.st_size and abs(
                             previous[1] - stat.st_mtime
                         ) < 0.001:
                             skipped += 1
                         else:
-                            contours = extract_contours(path)
-                            payload = json.dumps(
-                                [pack_contour(c) for c in contours]
-                            )
-                            db.execute(
+                            changed.append((path, stat.st_size, stat.st_mtime))
+                    except OSError:
+                        continue
+
+                total = len(files)
+                indexed = 0
+                processed = skipped
+                batch = []
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for result in pool.map(index_one_file, changed):
+                        path, size, mtime, payload, error = result
+                        processed += 1
+                        if payload is not None:
+                            batch.append((
+                                path, size, mtime, payload
+                            ))
+                            indexed += 1
+
+                        if len(batch) >= 100:
+                            db.executemany(
                                 """INSERT OR REPLACE INTO images
                                 (path,size,mtime,contours,indexed_at)
                                 VALUES(?,?,?,?,CURRENT_TIMESTAMP)""",
-                                (str(path), stat.st_size, stat.st_mtime, payload)
+                                batch
                             )
-                            indexed += 1
-                    except (OSError, cv2.error):
-                        pass
-                    if number % 5 == 0 or number == total:
-                        self.progress.emit(number, total, path.name)
+                            db.commit()
+                            batch.clear()
+
+                        if processed % 10 == 0 or processed == total:
+                            self.progress.emit(
+                                processed, total, Path(path).name
+                            )
+
+                if batch:
+                    db.executemany(
+                        """INSERT OR REPLACE INTO images
+                        (path,size,mtime,contours,indexed_at)
+                        VALUES(?,?,?,?,CURRENT_TIMESTAMP)""",
+                        batch
+                    )
                 db.commit()
+
             self.done.emit(indexed, skipped)
         except Exception as exc:
             self.error.emit(str(exc))
