@@ -297,7 +297,7 @@ class SearchWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ShapeFinder - поиск файлов по контуру")
+        self.setWindowTitle("ShapeFinder 0.2 - LIME EDITION")
         self.resize(1100, 760)
         self.folders = []
         self.sample = None
@@ -306,7 +306,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        title = QLabel("SHAPEFINDER")
+        title = QLabel("SHAPEFINDER  |  LIME EDITION")
         title.setObjectName("appTitle")
         layout.addWidget(title)
         layout.addWidget(QLabel(
