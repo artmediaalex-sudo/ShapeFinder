@@ -355,26 +355,37 @@ class RoiImageLabel(QLabel):
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Выделение формы на листе")
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        self.setWindowTitle("ShapeFinder 0.2.1 - Выделение формы на листе")
+        self.setWindowFlags(
+            Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
+            Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+        )
+        self.setWindowModality(Qt.ApplicationModal)
         self.resize(1150, 780)
         self.image = image
         rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
         h, w, channels = rgb.shape
         from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QScrollArea
         qimage = QImage(rgb.data, w, h, channels * w,
                         QImage.Format_RGB888).copy()
-        self.image_label = RoiImageLabel(QPixmap.fromImage(qimage), self)
+        pixmap = QPixmap.fromImage(qimage)
+        if pixmap.isNull():
+            raise RuntimeError("Qt не смог подготовить изображение для просмотра.")
+        self.image_label = RoiImageLabel(pixmap)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(
+        instruction = QLabel(
             "Зажми левую кнопку мыши и обведи прямоугольником одну деталь. "
             "Затем нажми «Использовать выделение»."
-        ))
-        from PySide6.QtWidgets import QScrollArea
-        scroll = QScrollArea()
+        )
+        instruction.setWordWrap(True)
+        layout.addWidget(instruction)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("roiScrollArea")
         scroll.setWidget(self.image_label)
         scroll.setWidgetResizable(False)
+        scroll.setMinimumSize(800, 500)
         layout.addWidget(scroll, 1)
 
         buttons = QDialogButtonBox()
@@ -399,7 +410,7 @@ class RoiSelectionDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ShapeFinder 0.2 - LIME EDITION")
+        self.setWindowTitle("ShapeFinder 0.2.1 - LIME EDITION")
         self.resize(1100, 760)
         self.folders = []
         self.sample = None
@@ -553,10 +564,21 @@ class MainWindow(QMainWindow):
         if image is None:
             QMessageBox.warning(self, "Ошибка", "Не удалось открыть файл.")
             return
-        dialog = RoiSelectionDialog(image, self)
-        if dialog.exec() != QDialog.Accepted:
+        try:
+            dialog = RoiSelectionDialog(image, self)
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            QApplication.processEvents()
+            if dialog.exec() != QDialog.Accepted:
+                return
+            crop = dialog.selected_crop()
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Ошибка окна выделения",
+                f"Не удалось открыть окно выделения фрагмента:\n{exc}"
+            )
             return
-        crop = dialog.selected_crop()
         if crop is None:
             QMessageBox.information(
                 self, "Нет выделения",
