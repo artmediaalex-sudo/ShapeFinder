@@ -307,7 +307,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
         title = QLabel("SHAPEFINDER")
-        title.setStyleSheet("font-size:25px;font-weight:700;")
+        title.setObjectName("appTitle")
         layout.addWidget(title)
         layout.addWidget(QLabel(
             "Поиск файлов JPG и PNG по внешнему силуэту детали"
@@ -351,7 +351,7 @@ class MainWindow(QMainWindow):
         self.slider.setRange(85, 95)
         self.slider.setValue(85)
         controls.addWidget(self.slider)
-        self.slider_label = QLabel("72%")
+        self.slider_label = QLabel("85%")
         controls.addWidget(self.slider_label)
         self.search_btn = QPushButton("НАЙТИ ФАЙЛЫ")
         self.search_btn.setMinimumHeight(38)
@@ -376,6 +376,11 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         layout.addWidget(self.table, 1)
 
+        footer = QLabel("Разработчик: Алексей Булавинцев  •  ShapeFinder")
+        footer.setObjectName("developerCredit")
+        footer.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(footer)
+
         self.add_btn.clicked.connect(self.add_folder)
         self.remove_btn.clicked.connect(self.remove_folder)
         self.index_btn.clicked.connect(self.start_index)
@@ -384,10 +389,28 @@ class MainWindow(QMainWindow):
         self.search_btn.clicked.connect(self.start_search)
         self.table.cellDoubleClicked.connect(self.open_result)
         self.setStyleSheet("""
-            QMainWindow { background:#fafafa; }
-            QGroupBox { font-weight:600; border:1px solid #ccc;
-                border-radius:6px; margin-top:8px; padding:8px; }
-            QPushButton { padding:8px 12px; }
+            QWidget { background-color: #111510; color: #EAF2E5; font-family: "Segoe UI"; font-size: 10pt; }
+            QMainWindow { background-color: #0B0F0C; }
+            QLabel { color: #EAF2E5; }
+            QLabel#appTitle { color: #C5F36B; font-size: 27px; font-weight: 800; letter-spacing: 1px; padding: 3px 0; }
+            QLabel#developerCredit { color: #9BAA91; font-size: 9pt; padding: 8px 4px 2px 4px; }
+            QGroupBox { background-color: #171E17; color: #C5F36B; font-weight: 700; border: 1px solid #354331; border-radius: 12px; margin-top: 12px; padding: 12px; }
+            QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 7px; color: #C5F36B; }
+            QListWidget, QTableWidget, QProgressBar { background-color: #0D120E; color: #EAF2E5; border: 1px solid #354331; border-radius: 8px; gridline-color: #283328; selection-background-color: #354B24; selection-color: #FFFFFF; padding: 5px; }
+            QHeaderView::section { background-color: #202A1E; color: #C5F36B; border: none; border-bottom: 1px solid #45583A; padding: 9px; font-weight: 700; }
+            QPushButton { color: #10150D; background-color: #B9E85A; border: 1px solid #D5FF83; border-bottom: 4px solid #789B32; border-radius: 9px; padding: 10px 15px; font-weight: 700; min-height: 18px; }
+            QPushButton:hover { background-color: #D0F77A; border-bottom-color: #91B943; }
+            QPushButton:pressed { background-color: #9CCB43; border-bottom-width: 1px; padding-top: 12px; }
+            QPushButton:disabled { color: #6F7868; background-color: #30392D; border: 1px solid #414B3D; }
+            QSlider::groove:horizontal { height: 8px; background: #303A2D; border-radius: 4px; }
+            QSlider::sub-page:horizontal { background: #B9E85A; border-radius: 4px; }
+            QSlider::handle:horizontal { background: #D5FF83; border: 2px solid #789B32; width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; }
+            QProgressBar { text-align: center; color: #EAF2E5; border: 1px solid #354331; padding: 2px; }
+            QProgressBar::chunk { background-color: #A9D94D; border-radius: 5px; }
+            QTableCornerButton::section { background-color: #202A1E; border: none; }
+            QScrollBar:vertical { background: #111810; width: 12px; margin: 2px; }
+            QScrollBar::handle:vertical { background: #536746; min-height: 25px; border-radius: 5px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """)
 
     def add_folder(self):
