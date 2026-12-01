@@ -1,0 +1,433 @@
+import os
+import sys
+import json
+import sqlite3
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
+    QVBoxLayout, QHBoxLayout, QListWidget, QTableWidget, QTableWidgetItem,
+    QHeaderView, QMessageBox, QProgressBar, QSlider, QGroupBox,
+    QAbstractItemView
+)
+
+APP_NAME = "ShapeFinder"
+EXTENSIONS = {".jpg", ".jpeg", ".png"}
+DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "shapefinder_index.sqlite3"
+
+
+def read_image(path):
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.ndim == 3 and img.shape[2] == 4:
+        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+        img = (img[:, :, :3].astype(np.float32) * alpha +
+               255.0 * (1.0 - alpha)).astype(np.uint8)
+    if img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return img
+
+
+def extract_contours(path, min_area_ratio=0.0007):
+    gray = read_image(path)
+    if gray is None:
+        return []
+    h, w = gray.shape
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, binary = cv2.threshold(blur, 0, 255,
+                              cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border = np.concatenate((binary[0], binary[-1],
+                             binary[:, 0], binary[:, -1]))
+    foreground = cv2.bitwise_not(binary) if np.mean(border) > 127 else binary
+    kernel_size = max(3, int(round(min(h, w) * 0.002)))
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)
+    )
+    foreground = cv2.morphologyEx(
+        foreground, cv2.MORPH_CLOSE, kernel, iterations=1
+    )
+    contours, _ = cv2.findContours(
+        foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    min_area = max(35.0, h * w * min_area_ratio)
+    result = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if min_area <= area <= h * w * 0.97:
+            perimeter = cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(
+                contour, max(1.0, perimeter * 0.0015), True
+            )
+            if len(approx) >= 5:
+                result.append(approx)
+    return result
+
+
+def shape_score(query, candidate):
+    distance = cv2.matchShapes(
+        query, candidate, cv2.CONTOURS_MATCH_I1, 0.0
+    )
+    score = 100.0 * math.exp(-2.2 * max(0.0, float(distance)))
+    return max(0.0, min(100.0, score))
+
+
+def pack_contour(contour):
+    return contour.reshape(-1, 2).tolist()
+
+
+def unpack_contour(points):
+    return np.asarray(points, dtype=np.int32).reshape(-1, 1, 2)
+
+
+class IndexWorker(QThread):
+    progress = Signal(int, int, str)
+    done = Signal(int, int)
+    error = Signal(str)
+
+    def __init__(self, folders):
+        super().__init__()
+        self.folders = folders
+
+    def run(self):
+        try:
+            with sqlite3.connect(DB_PATH) as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS images(
+                    path TEXT PRIMARY KEY, size INTEGER, mtime REAL,
+                    contours TEXT, indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )""")
+                files = []
+                for folder in self.folders:
+                    for base, _, names in os.walk(folder):
+                        for name in names:
+                            path = Path(base) / name
+                            if path.suffix.lower() in EXTENSIONS:
+                                files.append(path)
+                indexed = skipped = 0
+                total = len(files)
+                for number, path in enumerate(files, 1):
+                    try:
+                        stat = path.stat()
+                        previous = db.execute(
+                            "SELECT size,mtime FROM images WHERE path=?",
+                            (str(path),)
+                        ).fetchone()
+                        if previous and previous[0] == stat.st_size and abs(
+                            previous[1] - stat.st_mtime
+                        ) < 0.001:
+                            skipped += 1
+                        else:
+                            contours = extract_contours(path)
+                            payload = json.dumps(
+                                [pack_contour(c) for c in contours]
+                            )
+                            db.execute(
+                                """INSERT OR REPLACE INTO images
+                                (path,size,mtime,contours,indexed_at)
+                                VALUES(?,?,?,?,CURRENT_TIMESTAMP)""",
+                                (str(path), stat.st_size, stat.st_mtime, payload)
+                            )
+                            indexed += 1
+                    except (OSError, cv2.error):
+                        pass
+                    if number % 5 == 0 or number == total:
+                        self.progress.emit(number, total, path.name)
+                db.commit()
+            self.done.emit(indexed, skipped)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class SearchWorker(QThread):
+    progress = Signal(int, int)
+    done = Signal(list)
+    error = Signal(str)
+
+    def __init__(self, sample, threshold):
+        super().__init__()
+        self.sample = sample
+        self.threshold = threshold
+
+    def run(self):
+        try:
+            sample_contours = extract_contours(self.sample, 0.0001)
+            if not sample_contours:
+                self.error.emit("Не удалось выделить контур образца.")
+                return
+            query = max(sample_contours, key=cv2.contourArea)
+            with sqlite3.connect(DB_PATH) as db:
+                rows = db.execute(
+                    "SELECT path,contours FROM images"
+                ).fetchall()
+            hits = []
+            total = len(rows)
+            for number, (path, raw) in enumerate(rows, 1):
+                best = 0.0
+                for points in json.loads(raw or "[]"):
+                    try:
+                        candidate = unpack_contour(points)
+                        best = max(best, shape_score(query, candidate))
+                    except (ValueError, cv2.error):
+                        continue
+                if best >= self.threshold:
+                    hits.append((path, best))
+                if number % 20 == 0 or number == total:
+                    self.progress.emit(number, total)
+            hits.sort(key=lambda item: item[1], reverse=True)
+            self.done.emit(hits)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ShapeFinder - поиск файлов по контуру")
+        self.resize(1100, 760)
+        self.folders = []
+        self.sample = None
+        self.worker = None
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        title = QLabel("SHAPEFINDER")
+        title.setStyleSheet("font-size:25px;font-weight:700;")
+        layout.addWidget(title)
+        layout.addWidget(QLabel(
+            "Поиск файлов JPG и PNG по внешнему силуэту детали"
+        ))
+
+        upper = QHBoxLayout()
+        layout.addLayout(upper)
+        folder_box = QGroupBox("Папки с изображениями")
+        folder_layout = QVBoxLayout(folder_box)
+        self.folder_list = QListWidget()
+        folder_layout.addWidget(self.folder_list)
+        buttons = QHBoxLayout()
+        self.add_btn = QPushButton("Добавить папку")
+        self.remove_btn = QPushButton("Удалить")
+        buttons.addWidget(self.add_btn)
+        buttons.addWidget(self.remove_btn)
+        folder_layout.addLayout(buttons)
+        self.index_btn = QPushButton("Построить / обновить базу")
+        folder_layout.addWidget(self.index_btn)
+        upper.addWidget(folder_box, 1)
+
+        sample_box = QGroupBox("Форма для поиска")
+        sample_layout = QVBoxLayout(sample_box)
+        self.preview = QLabel("Образец не выбран")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumSize(300, 230)
+        self.preview.setStyleSheet("background:#eee;border:1px solid #bbb;")
+        sample_layout.addWidget(self.preview, 1)
+        buttons = QHBoxLayout()
+        self.sample_btn = QPushButton("Загрузить отдельную форму")
+        self.roi_btn = QPushButton("Выделить форму на листе")
+        buttons.addWidget(self.sample_btn)
+        buttons.addWidget(self.roi_btn)
+        sample_layout.addLayout(buttons)
+        upper.addWidget(sample_box, 1)
+
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        controls.addWidget(QLabel("Минимальная оценка сходства:"))
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(40, 99)
+        self.slider.setValue(72)
+        controls.addWidget(self.slider)
+        self.slider_label = QLabel("72%")
+        controls.addWidget(self.slider_label)
+        self.search_btn = QPushButton("НАЙТИ ФАЙЛЫ")
+        self.search_btn.setMinimumHeight(38)
+        controls.addWidget(self.search_btn)
+        self.slider.valueChanged.connect(
+            lambda value: self.slider_label.setText(f"{value}%")
+        )
+
+        self.progress = QProgressBar()
+        self.status = QLabel("Добавь папки и построй базу изображений.")
+        layout.addWidget(self.progress)
+        layout.addWidget(self.status)
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Исходный файл", "Сходство"])
+        self.table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.Stretch
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeToContents
+        )
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.table, 1)
+
+        self.add_btn.clicked.connect(self.add_folder)
+        self.remove_btn.clicked.connect(self.remove_folder)
+        self.index_btn.clicked.connect(self.start_index)
+        self.sample_btn.clicked.connect(self.load_sample)
+        self.roi_btn.clicked.connect(self.select_roi)
+        self.search_btn.clicked.connect(self.start_search)
+        self.table.cellDoubleClicked.connect(self.open_result)
+        self.setStyleSheet("""
+            QMainWindow { background:#fafafa; }
+            QGroupBox { font-weight:600; border:1px solid #ccc;
+                border-radius:6px; margin-top:8px; padding:8px; }
+            QPushButton { padding:8px 12px; }
+        """)
+
+    def add_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Выбери папку")
+        if path and path not in self.folders:
+            self.folders.append(path)
+            self.folder_list.addItem(path)
+
+    def remove_folder(self):
+        index = self.folder_list.currentRow()
+        if index >= 0:
+            self.folders.pop(index)
+            self.folder_list.takeItem(index)
+
+    def set_sample(self, path):
+        self.sample = path
+        pixmap = QPixmap(path)
+        self.preview.setPixmap(pixmap.scaled(
+            self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+        ))
+        self.status.setText(f"Образец: {Path(path).name}")
+
+    def load_sample(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выбери образец", "", "Images (*.jpg *.jpeg *.png)"
+        )
+        if path:
+            self.set_sample(path)
+
+    def select_roi(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выбери лист с деталями", "",
+            "Images (*.jpg *.jpeg *.png)"
+        )
+        if not path:
+            return
+        image = read_image(path)
+        if image is None:
+            QMessageBox.warning(self, "Ошибка", "Не удалось открыть файл.")
+            return
+        display = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        x, y, width, height = map(int, cv2.selectROI(
+            "Select item and press ENTER", display, False, False
+        ))
+        cv2.destroyAllWindows()
+        if width <= 0 or height <= 0:
+            return
+        output = DATA_DIR / "sample_crop.png"
+        cv2.imencode(
+            ".png", image[y:y+height, x:x+width]
+        )[1].tofile(str(output))
+        self.set_sample(str(output))
+
+    def start_index(self):
+        if not self.folders:
+            QMessageBox.information(
+                self, "Нет папок", "Добавь папки базы изображений."
+            )
+            return
+        self.busy(True)
+        self.worker = IndexWorker(self.folders)
+        self.worker.progress.connect(self.index_progress)
+        self.worker.done.connect(self.index_done)
+        self.worker.error.connect(self.failed)
+        self.worker.start()
+
+    def index_progress(self, current, total, name):
+        self.progress.setMaximum(max(1, total))
+        self.progress.setValue(current)
+        self.status.setText(f"Индексирование {current}/{total}: {name}")
+
+    def index_done(self, indexed, skipped):
+        self.busy(False)
+        self.status.setText(
+            f"База готова. Обработано: {indexed}; без изменений: {skipped}."
+        )
+        QMessageBox.information(
+            self, "Готово",
+            f"Индексирование завершено.\nОбработано: {indexed}\n"
+            f"Пропущено: {skipped}"
+        )
+
+    def start_search(self):
+        if not self.sample:
+            QMessageBox.information(self, "Нет образца", "Загрузи форму.")
+            return
+        if not DB_PATH.exists():
+            QMessageBox.information(
+                self, "Нет базы", "Сначала построй базу изображений."
+            )
+            return
+        self.busy(True)
+        self.table.setRowCount(0)
+        self.worker = SearchWorker(self.sample, self.slider.value())
+        self.worker.progress.connect(self.search_progress)
+        self.worker.done.connect(self.search_done)
+        self.worker.error.connect(self.failed)
+        self.worker.start()
+
+    def search_progress(self, current, total):
+        self.progress.setMaximum(max(1, total))
+        self.progress.setValue(current)
+        self.status.setText(f"Поиск файлов: {current}/{total}")
+
+    def search_done(self, hits):
+        self.busy(False)
+        self.table.setRowCount(len(hits))
+        for row, (path, score) in enumerate(hits):
+            self.table.setItem(row, 0, QTableWidgetItem(path))
+            self.table.setItem(row, 1, QTableWidgetItem(f"{score:.1f}%"))
+        self.status.setText(f"Найдено файлов: {len(hits)}.")
+
+    def failed(self, message):
+        self.busy(False)
+        QMessageBox.critical(self, "Ошибка", message)
+        self.status.setText("Операция завершилась с ошибкой.")
+
+    def open_result(self, row, column):
+        item = self.table.item(row, 0)
+        if item and Path(item.text()).exists():
+            os.startfile(item.text())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.sample:
+            self.preview.setPixmap(QPixmap(self.sample).scaled(
+                self.preview.size(), Qt.KeepAspectRatio,
+                Qt.SmoothTransformation
+            ))
+
+    def busy(self, value):
+        for widget in (
+            self.add_btn, self.remove_btn, self.index_btn,
+            self.sample_btn, self.roi_btn, self.search_btn
+        ):
+            widget.setEnabled(not value)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
