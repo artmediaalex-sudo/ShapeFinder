@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint, QTimer, QElapsedTimer
+from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint, QTimer, QElapsedTimer, QRectF
 from PySide6.QtGui import QPixmap, QPainter, QPen, QColor, QFont, QLinearGradient, QBrush
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
