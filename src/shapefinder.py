@@ -373,7 +373,7 @@ class RoiImageLabel(QLabel):
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ShapeFinder 0.2.1 - Выделение формы на листе")
+        self.setWindowTitle("ShapeFinder 0.2.2 - Выделение формы на листе")
         self.setWindowFlags(
             Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
             Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
@@ -428,7 +428,7 @@ class RoiSelectionDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ShapeFinder 0.2.1 - LIME EDITION")
+        self.setWindowTitle("ShapeFinder 0.2.2 - LIME EDITION")
         self.resize(1100, 760)
         self.folders = []
         self.sample = None
@@ -733,11 +733,13 @@ class SplashScreen(QWidget):
         painter.drawLine(151, 161, 190, 200)
         painter.setPen(QPen(QColor("#E8FFB5"), 3, Qt.SolidLine, Qt.RoundCap,
                             Qt.RoundJoin))
-        painter.drawPolyline([
+        logo_points = [
             QPoint(91, 137), QPoint(109, 105), QPoint(129, 119),
             QPoint(143, 94), QPoint(151, 142), QPoint(122, 158),
             QPoint(91, 137)
-        ])
+        ]
+        for first, second in zip(logo_points, logo_points[1:]):
+            painter.drawLine(first, second)
 
         title_alpha = max(0.0, min(1.0, (elapsed - 220) / 500.0))
         painter.setOpacity(title_alpha)
