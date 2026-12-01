@@ -7,13 +7,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint
+from PySide6.QtGui import QPixmap, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
     QVBoxLayout, QHBoxLayout, QListWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QMessageBox, QProgressBar, QSlider, QGroupBox,
-    QAbstractItemView
+    QAbstractItemView, QDialog, QDialogButtonBox
 )
 
 APP_NAME = "ShapeFinder"
@@ -294,6 +294,108 @@ class SearchWorker(QThread):
             self.error.emit(str(exc))
 
 
+class RoiImageLabel(QLabel):
+    """Image label with a mouse-drawn rectangular selection."""
+    def __init__(self, pixmap, parent=None):
+        super().__init__(parent)
+        self.original_pixmap = pixmap
+        self.selection = QRect()
+        self.drag_start = None
+        self.setAlignment(Qt.AlignCenter)
+        scaled = pixmap.scaled(1100, 680, Qt.KeepAspectRatio,
+                               Qt.SmoothTransformation)
+        self.setPixmap(scaled)
+        self.setFixedSize(scaled.size())
+        self.setCursor(Qt.CrossCursor)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_start = event.position().toPoint()
+            self.selection = QRect(self.drag_start, self.drag_start)
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.drag_start is not None:
+            self.selection = QRect(
+                self.drag_start, event.position().toPoint()
+            ).normalized()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.drag_start is not None:
+            self.selection = QRect(
+                self.drag_start, event.position().toPoint()
+            ).normalized()
+            self.drag_start = None
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.selection.isNull():
+            painter = QPainter(self)
+            painter.setPen(QPen(Qt.green, 3))
+            painter.drawRect(self.selection)
+            painter.end()
+
+    def selected_original_rect(self):
+        if self.selection.width() < 5 or self.selection.height() < 5:
+            return None
+        pix = self.pixmap()
+        sx = self.original_pixmap.width() / pix.width()
+        sy = self.original_pixmap.height() / pix.height()
+        x = max(0, int(self.selection.x() * sx))
+        y = max(0, int(self.selection.y() * sy))
+        right = min(self.original_pixmap.width(),
+                    int((self.selection.x() + self.selection.width()) * sx))
+        bottom = min(self.original_pixmap.height(),
+                     int((self.selection.y() + self.selection.height()) * sy))
+        return x, y, right - x, bottom - y
+
+
+class RoiSelectionDialog(QDialog):
+    def __init__(self, image, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Выделение формы на листе")
+        self.setWindowFlags(self.windowFlags() | Qt.Window)
+        self.resize(1150, 780)
+        self.image = image
+        rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        h, w, channels = rgb.shape
+        from PySide6.QtGui import QImage
+        qimage = QImage(rgb.data, w, h, channels * w,
+                        QImage.Format_RGB888).copy()
+        self.image_label = RoiImageLabel(QPixmap.fromImage(qimage), self)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Зажми левую кнопку мыши и обведи прямоугольником одну деталь. "
+            "Затем нажми «Использовать выделение»."
+        ))
+        from PySide6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidget(self.image_label)
+        scroll.setWidgetResizable(False)
+        layout.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox()
+        self.accept_button = buttons.addButton(
+            "Использовать выделение", QDialogButtonBox.AcceptRole
+        )
+        self.cancel_button = buttons.addButton(
+            "Отмена", QDialogButtonBox.RejectRole
+        )
+        self.accept_button.clicked.connect(self.accept)
+        self.cancel_button.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_crop(self):
+        rect = self.image_label.selected_original_rect()
+        if rect is None:
+            return None
+        x, y, width, height = rect
+        return self.image[y:y + height, x:x + width]
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -451,17 +553,22 @@ class MainWindow(QMainWindow):
         if image is None:
             QMessageBox.warning(self, "Ошибка", "Не удалось открыть файл.")
             return
-        display = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-        x, y, width, height = map(int, cv2.selectROI(
-            "Select item and press ENTER", display, False, False
-        ))
-        cv2.destroyAllWindows()
-        if width <= 0 or height <= 0:
+        dialog = RoiSelectionDialog(image, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        crop = dialog.selected_crop()
+        if crop is None:
+            QMessageBox.information(
+                self, "Нет выделения",
+                "Сначала выдели деталь прямоугольником мыши."
+            )
             return
         output = DATA_DIR / "sample_crop.png"
-        cv2.imencode(
-            ".png", image[y:y+height, x:x+width]
-        )[1].tofile(str(output))
+        ok, encoded = cv2.imencode(".png", crop)
+        if not ok:
+            QMessageBox.warning(self, "Ошибка", "Не удалось сохранить выделение.")
+            return
+        encoded.tofile(str(output))
         self.set_sample(str(output))
 
     def start_index(self):
