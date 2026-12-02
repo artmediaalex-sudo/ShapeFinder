@@ -23,6 +23,19 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "shapefinder_index.sqlite3"
 
 
+def read_color_image(path):
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+        img = (img[:, :, :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
+    return img[:, :, :3].copy()
+
+
 def read_image(path):
     raw = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
@@ -378,7 +391,7 @@ class RoiImageLabel(QLabel):
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ShapeFinder 0.2.3 - Выделение формы на листе")
+        self.setWindowTitle("ShapeFinder 0.2.4 - Выделение формы на листе")
         self.setWindowFlags(
             Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
             Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
@@ -434,7 +447,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ShapeFinder 0.2.3 - LIME EDITION")
-        self.resize(1100, 760)
+        self.resize(1700, 1050)
         self.folders = []
         self.sample = None
         self.worker = None
@@ -514,24 +527,24 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setMinimumWidth(390)
-        results_layout.addWidget(self.table, 3)
+        results_layout.addWidget(self.table, 2)
 
         preview_box = QGroupBox("Предпросмотр найденных деталей")
         preview_layout = QVBoxLayout(preview_box)
         self.result_preview = QLabel("Выбери результат поиска")
         self.result_preview.setAlignment(Qt.AlignCenter)
-        self.result_preview.setMinimumSize(420, 300)
+        self.result_preview.setMinimumSize(840, 600)
         self.result_preview.setStyleSheet(
             "background:#090D0A;border:1px solid #536746;border-radius:8px;"
         )
         self.result_preview.setScaledContents(False)
         preview_layout.addWidget(self.result_preview, 1)
         self.preview_info = QLabel(
-            "Найденные контуры будут выделены салатовым цветом"
+            "Совпадающие детали останутся в исходном цвете, фон будет затемнён"
         )
         self.preview_info.setWordWrap(True)
         preview_layout.addWidget(self.preview_info)
-        results_layout.addWidget(preview_box, 4)
+        results_layout.addWidget(preview_box, 6)
 
         footer = QLabel("Разработчик: Алексей Булавинцев  •  ShapeFinder")
         footer.setObjectName("developerCredit")
@@ -715,35 +728,19 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self.search_hits):
             return
         path, best_score, matched = self.search_hits[row]
-        image = read_image(path)
+        image = read_color_image(path)
         if image is None:
             self.result_preview.setText("Не удалось открыть изображение")
             self.result_preview.setPixmap(QPixmap())
             return
 
-        # Dim the complete sheet, then softly illuminate every matching contour.
-        base = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-        dimmed = cv2.convertScaleAbs(base, alpha=0.38, beta=0)
+        # Совпавшие детали остаются в исходных цветах, всё остальное затемняется.
+        dimmed = cv2.convertScaleAbs(image, alpha=0.30, beta=0)
         mask = np.zeros(image.shape[:2], dtype=np.uint8)
         for points, score in matched:
             contour = unpack_contour(points)
             cv2.drawContours(mask, [contour], -1, 255, thickness=cv2.FILLED)
-
-        lime = np.zeros_like(dimmed)
-        lime[:] = (107, 243, 197)  # BGR equivalent of the LIME palette
-        highlighted = cv2.addWeighted(dimmed, 0.72, lime, 0.28, 0)
-        dimmed[mask > 0] = highlighted[mask > 0]
-
-        for points, score in matched:
-            contour = unpack_contour(points)
-            cv2.drawContours(dimmed, [contour], -1, (107, 243, 197), 3)
-            x, y, width, height = cv2.boundingRect(contour)
-            label = f"{score:.0f}%"
-            cv2.putText(
-                dimmed, label, (x, max(22, y - 7)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 255, 170), 2,
-                cv2.LINE_AA
-            )
+        dimmed[mask > 0] = image[mask > 0]
 
         rgb = cv2.cvtColor(dimmed, cv2.COLOR_BGR2RGB)
         height, width, channels = rgb.shape
@@ -758,7 +755,7 @@ class MainWindow(QMainWindow):
         self.preview_info.setText(
             f"{Path(path).name}\nСовпадений на листе: {len(matched)}"
             f" • Лучшее совпадение: {best_score:.1f}%\n"
-            "Салатовым отмечены найденные контуры; остальные области затемнены."
+            "Найденные детали показаны в исходных цветах; остальные области затемнены."
         )
 
     def failed(self, message):
