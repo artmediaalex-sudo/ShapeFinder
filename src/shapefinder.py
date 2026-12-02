@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal, QRect, QPoint, QTimer, QElapsedTimer, QRectF
-from PySide6.QtGui import QPixmap, QPainter, QPen, QColor, QFont, QLinearGradient, QBrush
+from PySide6.QtGui import QPixmap, QPainter, QPen, QColor, QFont, QLinearGradient, QBrush, QImage
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
     QVBoxLayout, QHBoxLayout, QListWidget, QTableWidget, QTableWidgetItem,
@@ -277,15 +277,20 @@ class SearchWorker(QThread):
             hits = []
             total = len(rows)
             for number, (path, raw) in enumerate(rows, 1):
+                matched = []
                 best = 0.0
                 for points in json.loads(raw or "[]"):
                     try:
                         candidate = unpack_contour(points)
-                        best = max(best, shape_score(query, candidate))
+                        score = shape_score(query, candidate)
+                        best = max(best, score)
+                        if score >= self.threshold:
+                            matched.append((points, score))
                     except (ValueError, cv2.error):
                         continue
-                if best >= self.threshold:
-                    hits.append((path, best))
+                if matched:
+                    matched.sort(key=lambda item: item[1], reverse=True)
+                    hits.append((path, best, matched))
                 if number % 20 == 0 or number == total:
                     self.progress.emit(number, total)
             hits.sort(key=lambda item: item[1], reverse=True)
@@ -433,6 +438,7 @@ class MainWindow(QMainWindow):
         self.folders = []
         self.sample = None
         self.worker = None
+        self.search_hits = []
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -495,8 +501,10 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Добавь папки и построй базу изображений.")
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
+        results_layout = QHBoxLayout()
+        layout.addLayout(results_layout, 1)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Исходный файл", "Совпадение контура"])
+        self.table.setHorizontalHeaderLabels(["Исходный файл", "Совпадение"])
         self.table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.Stretch
         )
@@ -505,7 +513,25 @@ class MainWindow(QMainWindow):
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        layout.addWidget(self.table, 1)
+        self.table.setMinimumWidth(390)
+        results_layout.addWidget(self.table, 3)
+
+        preview_box = QGroupBox("Предпросмотр найденных деталей")
+        preview_layout = QVBoxLayout(preview_box)
+        self.result_preview = QLabel("Выбери результат поиска")
+        self.result_preview.setAlignment(Qt.AlignCenter)
+        self.result_preview.setMinimumSize(420, 300)
+        self.result_preview.setStyleSheet(
+            "background:#090D0A;border:1px solid #536746;border-radius:8px;"
+        )
+        self.result_preview.setScaledContents(False)
+        preview_layout.addWidget(self.result_preview, 1)
+        self.preview_info = QLabel(
+            "Найденные контуры будут выделены салатовым цветом"
+        )
+        self.preview_info.setWordWrap(True)
+        preview_layout.addWidget(self.preview_info)
+        results_layout.addWidget(preview_box, 4)
 
         footer = QLabel("Разработчик: Алексей Булавинцев  •  ShapeFinder")
         footer.setObjectName("developerCredit")
@@ -518,6 +544,7 @@ class MainWindow(QMainWindow):
         self.sample_btn.clicked.connect(self.load_sample)
         self.roi_btn.clicked.connect(self.select_roi)
         self.search_btn.clicked.connect(self.start_search)
+        self.table.cellClicked.connect(self.show_result_preview)
         self.table.cellDoubleClicked.connect(self.open_result)
         self.setStyleSheet("""
             QWidget { background-color: #111510; color: #EAF2E5; font-family: "Segoe UI"; font-size: 10pt; }
@@ -651,6 +678,10 @@ class MainWindow(QMainWindow):
             return
         self.busy(True)
         self.table.setRowCount(0)
+        self.search_hits = []
+        self.result_preview.setText("Выполняется поиск...")
+        self.result_preview.setPixmap(QPixmap())
+        self.preview_info.setText("Ожидай завершения поиска")
         self.worker = SearchWorker(self.sample, self.slider.value())
         self.worker.progress.connect(self.search_progress)
         self.worker.done.connect(self.search_done)
@@ -664,11 +695,71 @@ class MainWindow(QMainWindow):
 
     def search_done(self, hits):
         self.busy(False)
+        self.search_hits = hits
         self.table.setRowCount(len(hits))
-        for row, (path, score) in enumerate(hits):
+        for row, (path, score, matched) in enumerate(hits):
             self.table.setItem(row, 0, QTableWidgetItem(path))
-            self.table.setItem(row, 1, QTableWidgetItem(f"{score:.1f}%"))
+            self.table.setItem(
+                row, 1, QTableWidgetItem(f"{score:.1f}% ({len(matched)} шт.)")
+            )
+        if hits:
+            self.table.selectRow(0)
+            self.show_result_preview(0, 0)
+        else:
+            self.result_preview.setText("Подходящие детали не найдены")
+            self.result_preview.setPixmap(QPixmap())
+            self.preview_info.setText("Попробуй снизить порог совпадения")
         self.status.setText(f"Найдено файлов: {len(hits)}.")
+
+    def show_result_preview(self, row, column=0):
+        if row < 0 or row >= len(self.search_hits):
+            return
+        path, best_score, matched = self.search_hits[row]
+        image = read_image(path)
+        if image is None:
+            self.result_preview.setText("Не удалось открыть изображение")
+            self.result_preview.setPixmap(QPixmap())
+            return
+
+        # Dim the complete sheet, then softly illuminate every matching contour.
+        base = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        dimmed = cv2.convertScaleAbs(base, alpha=0.38, beta=0)
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
+        for points, score in matched:
+            contour = unpack_contour(points)
+            cv2.drawContours(mask, [contour], -1, 255, thickness=cv2.FILLED)
+
+        lime = np.zeros_like(dimmed)
+        lime[:] = (107, 243, 197)  # BGR equivalent of the LIME palette
+        highlighted = cv2.addWeighted(dimmed, 0.72, lime, 0.28, 0)
+        dimmed[mask > 0] = highlighted[mask > 0]
+
+        for points, score in matched:
+            contour = unpack_contour(points)
+            cv2.drawContours(dimmed, [contour], -1, (107, 243, 197), 3)
+            x, y, width, height = cv2.boundingRect(contour)
+            label = f"{score:.0f}%"
+            cv2.putText(
+                dimmed, label, (x, max(22, y - 7)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 255, 170), 2,
+                cv2.LINE_AA
+            )
+
+        rgb = cv2.cvtColor(dimmed, cv2.COLOR_BGR2RGB)
+        height, width, channels = rgb.shape
+        qimage = QImage(
+            rgb.data, width, height, channels * width, QImage.Format_RGB888
+        ).copy()
+        pixmap = QPixmap.fromImage(qimage)
+        self.result_preview.setPixmap(pixmap.scaled(
+            self.result_preview.size(), Qt.KeepAspectRatio,
+            Qt.SmoothTransformation
+        ))
+        self.preview_info.setText(
+            f"{Path(path).name}\nСовпадений на листе: {len(matched)}"
+            f" • Лучшее совпадение: {best_score:.1f}%\n"
+            "Салатовым отмечены найденные контуры; остальные области затемнены."
+        )
 
     def failed(self, message):
         self.busy(False)
@@ -687,6 +778,9 @@ class MainWindow(QMainWindow):
                 self.preview.size(), Qt.KeepAspectRatio,
                 Qt.SmoothTransformation
             ))
+        current = self.table.currentRow()
+        if current >= 0 and current < len(self.search_hits):
+            self.show_result_preview(current, 0)
 
     def busy(self, value):
         for widget in (
