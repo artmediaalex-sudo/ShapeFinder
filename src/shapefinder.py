@@ -378,7 +378,7 @@ class RoiImageLabel(QLabel):
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ShapeFinder 0.2.2 - Выделение формы на листе")
+        self.setWindowTitle("ShapeFinder 0.2.3 - Выделение формы на листе")
         self.setWindowFlags(
             Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
             Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
@@ -433,7 +433,7 @@ class RoiSelectionDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ShapeFinder 0.2.2 - LIME EDITION")
+        self.setWindowTitle("ShapeFinder 0.2.3 - LIME EDITION")
         self.resize(1100, 760)
         self.folders = []
         self.sample = None
