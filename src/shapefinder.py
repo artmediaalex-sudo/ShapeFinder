@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ShapeFinder"
+APP_VERSION = "0.2.5"
+INDEX_ALGORITHM_VERSION = "2"
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,15 +84,16 @@ def extract_contours(path, min_area_ratio=0.0007):
             approx = cv2.approxPolyDP(
                 contour, max(1.0, perimeter * 0.0015), True
             )
-            if len(approx) >= 5:
-                result.append(approx)
+            # Keep simple shapes such as triangles and rectangles.
+            if len(approx) >= 3:
+                result.append(contour)
     return result
 
 
 def contour_fourier_descriptor(contour, samples=128, harmonics=32):
     """Rotation-, scale-, translation- and start-point-invariant outline descriptor."""
     points = contour.reshape(-1, 2).astype(np.float64)
-    if len(points) < 5:
+    if len(points) < 3:
         return None
 
     # Remove consecutive duplicate points before arc-length resampling.
@@ -142,10 +145,21 @@ def shape_score(query, candidate):
     if not math.isfinite(hu_distance):
         return 0.0
 
-    # The previous exponential formula compressed unrelated shapes near 100%.
-    # This calibration deliberately penalizes outline differences much more.
-    combined_distance = (32.0 * outline_distance +
-                         0.12 * math.log1p(max(0.0, hu_distance) * 10.0))
+    # Compare bounding dimensions as well as outline geometry.
+    # Sorting sides makes the size check independent of rotation.
+    q_rect = cv2.minAreaRect(query)
+    c_rect = cv2.minAreaRect(candidate)
+    q_dims = sorted([max(1.0, float(q_rect[1][0])),
+                     max(1.0, float(q_rect[1][1]))])
+    c_dims = sorted([max(1.0, float(c_rect[1][0])),
+                     max(1.0, float(c_rect[1][1]))])
+    size_distance = 0.5 * (
+        abs(math.log(c_dims[0] / q_dims[0])) +
+        abs(math.log(c_dims[1] / q_dims[1]))
+    )
+    outline_distance_total = (32.0 * outline_distance +
+                              0.12 * math.log1p(max(0.0, hu_distance) * 10.0))
+    combined_distance = outline_distance_total + 1.8 * size_distance
     score = 100.0 * math.exp(-combined_distance)
     return max(0.0, min(100.0, score))
 
@@ -191,6 +205,17 @@ class IndexWorker(QThread):
                     path TEXT PRIMARY KEY, size INTEGER, mtime REAL,
                     contours TEXT, indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )""")
+                db.execute("""CREATE TABLE IF NOT EXISTS app_settings(
+                    key TEXT PRIMARY KEY, value TEXT
+                )""")
+                row = db.execute(
+                    "SELECT value FROM app_settings WHERE key='index_algorithm'"
+                ).fetchone()
+                rebuild_required = not row or row[0] != INDEX_ALGORITHM_VERSION
+                db.execute(
+                    "INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)",
+                    ("index_algorithm", INDEX_ALGORITHM_VERSION)
+                )
 
                 files = []
                 for folder in self.folders:
@@ -201,7 +226,7 @@ class IndexWorker(QThread):
                                 files.append(path)
 
                 # Read existing metadata once instead of querying SQLite per file.
-                existing = {
+                existing = {} if rebuild_required else {
                     row[0]: (row[1], row[2])
                     for row in db.execute("SELECT path,size,mtime FROM images")
                 }
@@ -391,7 +416,7 @@ class RoiImageLabel(QLabel):
 class RoiSelectionDialog(QDialog):
     def __init__(self, image, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ShapeFinder 0.2.4 - Выделение формы на листе")
+        self.setWindowTitle(f"ShapeFinder {APP_VERSION} - Выделение формы на листе")
         self.setWindowFlags(
             Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
             Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
@@ -446,7 +471,7 @@ class RoiSelectionDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ShapeFinder 0.2.3 - LIME EDITION")
+        self.setWindowTitle("{APP_VERSION} - LIME EDITION")
         self.resize(1700, 1050)
         self.folders = []
         self.sample = None
