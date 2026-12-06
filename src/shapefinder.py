@@ -17,8 +17,8 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ShapeFinder"
-APP_VERSION = "0.2.5"
-INDEX_ALGORITHM_VERSION = "2"
+APP_VERSION = "0.2.6"
+INDEX_ALGORITHM_VERSION = "3"
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -84,8 +84,11 @@ def extract_contours(path, min_area_ratio=0.0007):
             approx = cv2.approxPolyDP(
                 contour, max(1.0, perimeter * 0.0015), True
             )
-            # Keep simple shapes such as triangles and rectangles.
-            if len(approx) >= 3:
+            # Keep the proven simplified contour for complex silhouettes.
+            # Use the original contour for simple polygons with fewer corners.
+            if len(approx) >= 5:
+                result.append(approx)
+            elif len(approx) >= 3:
                 result.append(contour)
     return result
 
@@ -100,7 +103,7 @@ def contour_fourier_descriptor(contour, samples=128, harmonics=32):
     keep = np.ones(len(points), dtype=bool)
     keep[1:] = np.any(np.diff(points, axis=0) != 0, axis=1)
     points = points[keep]
-    if len(points) < 5:
+    if len(points) < 3:
         return None
 
     closed = np.vstack((points, points[0]))
@@ -159,7 +162,7 @@ def shape_score(query, candidate):
     )
     outline_distance_total = (32.0 * outline_distance +
                               0.12 * math.log1p(max(0.0, hu_distance) * 10.0))
-    combined_distance = outline_distance_total + 1.8 * size_distance
+    combined_distance = outline_distance_total + 0.65 * size_distance
     score = 100.0 * math.exp(-combined_distance)
     return max(0.0, min(100.0, score))
 
