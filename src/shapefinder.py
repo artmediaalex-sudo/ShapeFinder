@@ -471,7 +471,7 @@ class RoiSelectionDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("{APP_VERSION} - LIME EDITION")
+        self.setWindowTitle(f"ShapeFinder {APP_VERSION} - LIME EDITION")
         self.resize(1700, 1050)
         self.folders = []
         self.sample = None
