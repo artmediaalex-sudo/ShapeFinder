@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ShapeFinder"
-APP_VERSION = "0.2.6"
+APP_VERSION = "0.2.7"
 INDEX_ALGORITHM_VERSION = "3"
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
@@ -211,10 +211,7 @@ class IndexWorker(QThread):
                 db.execute("""CREATE TABLE IF NOT EXISTS app_settings(
                     key TEXT PRIMARY KEY, value TEXT
                 )""")
-                row = db.execute(
-                    "SELECT value FROM app_settings WHERE key='index_algorithm'"
-                ).fetchone()
-                rebuild_required = not row or row[0] != INDEX_ALGORITHM_VERSION
+                # Preserve existing contours; only new or modified images are re-indexed.
                 db.execute(
                     "INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)",
                     ("index_algorithm", INDEX_ALGORITHM_VERSION)
@@ -229,7 +226,7 @@ class IndexWorker(QThread):
                                 files.append(path)
 
                 # Read existing metadata once instead of querying SQLite per file.
-                existing = {} if rebuild_required else {
+                existing = {
                     row[0]: (row[1], row[2])
                     for row in db.execute("SELECT path,size,mtime FROM images")
                 }
