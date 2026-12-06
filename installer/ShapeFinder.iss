@@ -1,5 +1,5 @@
 #define MyAppName "ShapeFinder"
-#define MyAppVersion "0.2.6"
+#define MyAppVersion "0.2.7"
 #define MyAppExeName "ShapeFinder.exe"
 
 [Setup]
